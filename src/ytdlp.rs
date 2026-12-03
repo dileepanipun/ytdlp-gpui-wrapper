@@ -1,5 +1,5 @@
 use regex::Regex;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +35,27 @@ impl Quality {
         }
     }
 
+    fn key(self) -> &'static str {
+        match self {
+            Quality::Best => "best",
+            Quality::P1080 => "1080",
+            Quality::P720 => "720",
+            Quality::P480 => "480",
+            Quality::AudioOnly => "audio",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "best" => Some(Quality::Best),
+            "1080" => Some(Quality::P1080),
+            "720" => Some(Quality::P720),
+            "480" => Some(Quality::P480),
+            "audio" => Some(Quality::AudioOnly),
+            _ => None,
+        }
+    }
+
     fn format_args(self) -> Vec<&'static str> {
         match self {
             Quality::Best => vec!["-f", "bv*+ba/b"],
@@ -44,6 +65,116 @@ impl Quality {
             Quality::AudioOnly => vec!["-x", "--audio-format", "mp3", "--audio-quality", "0"],
         }
     }
+}
+
+/// In-progress download that should resume if the app is closed mid-transfer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveSession {
+    pub url: String,
+    pub quality: Quality,
+    pub output_dir: PathBuf,
+    pub progress: f32,
+}
+
+impl ActiveSession {
+    pub fn path() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ytdlp-gpui")
+            .join("active-session")
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    pub fn load() -> Option<Self> {
+        Self::load_from(&Self::path())
+    }
+
+    pub fn clear() {
+        let _ = std::fs::remove_file(Self::path());
+    }
+
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let body = format!(
+            "url={}\nquality={}\noutput_dir={}\nprogress={}\n",
+            escape_field(&self.url),
+            self.quality.key(),
+            escape_field(&path_display(&self.output_dir)),
+            self.progress
+        );
+
+        let tmp = path.with_extension("tmp");
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(body.as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+
+    pub fn load_from(path: &Path) -> Option<Self> {
+        let body = std::fs::read_to_string(path).ok()?;
+        Self::parse(&body)
+    }
+
+    pub fn parse(body: &str) -> Option<Self> {
+        let mut url = None;
+        let mut quality = None;
+        let mut output_dir = None;
+        let mut progress = 0.0_f32;
+
+        for line in body.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "url" => url = Some(unescape_field(value)),
+                "quality" => quality = Quality::from_key(value),
+                "output_dir" => output_dir = Some(PathBuf::from(unescape_field(value))),
+                "progress" => progress = value.parse().unwrap_or(0.0),
+                _ => {}
+            }
+        }
+
+        Some(Self {
+            url: url.filter(|u| !u.is_empty())?,
+            quality: quality?,
+            output_dir: output_dir?,
+            progress: progress.clamp(0.0, 100.0),
+        })
+    }
+}
+
+fn escape_field(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+fn unescape_field(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -119,25 +250,7 @@ fn run_download(
         return;
     }
 
-    let output_template = output_dir
-        .join("%(title).200B [%(id)s].%(ext)s")
-        .to_string_lossy()
-        .into_owned();
-
-    let mut args = vec![
-        "--newline".to_string(),
-        "--no-playlist".to_string(),
-        "--no-mtime".to_string(),
-        "--progress".to_string(),
-        "-o".to_string(),
-        output_template,
-    ];
-
-    for arg in quality.format_args() {
-        args.push(arg.to_string());
-    }
-
-    args.push(url);
+    let args = ytdlp_args(&url, quality, &output_dir);
 
     let _ = tx.send(DownloadEvent::Log(format!(
         "$ yt-dlp {}",
@@ -318,6 +431,31 @@ fn handle_line(
     let _ = tx.send(DownloadEvent::Log(trimmed.to_string()));
 }
 
+/// Build the yt-dlp argv used for downloads (including resume support).
+pub fn ytdlp_args(url: &str, quality: Quality, output_dir: &Path) -> Vec<String> {
+    let output_template = output_dir
+        .join("%(title).200B [%(id)s].%(ext)s")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut args = vec![
+        "--newline".to_string(),
+        "--no-playlist".to_string(),
+        "--no-mtime".to_string(),
+        "--continue".to_string(),
+        "--progress".to_string(),
+        "-o".to_string(),
+        output_template,
+    ];
+
+    for arg in quality.format_args() {
+        args.push(arg.to_string());
+    }
+
+    args.push(url.to_string());
+    args
+}
+
 fn which(bin: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths).find_map(|dir| {
@@ -377,5 +515,54 @@ mod tests {
     fn ignores_non_progress_download_lines() {
         assert!(parse_progress_line("[download] Destination: /tmp/foo.mp4").is_none());
         assert!(parse_progress_line("[download] Downloading item 1 of 1").is_none());
+    }
+
+    #[test]
+    fn session_roundtrip_preserves_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytdlp-gpui-session-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("active-session");
+
+        let original = ActiveSession {
+            url: "https://www.youtube.com/watch?v=jNQXAC9IVRw".into(),
+            quality: Quality::P720,
+            output_dir: PathBuf::from("/tmp/ytdlp downloads/out"),
+            progress: 37.5,
+        };
+
+        original.save_to(&path).unwrap();
+        let loaded = ActiveSession::load_from(&path).unwrap();
+        assert_eq!(loaded, original);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_parse_rejects_incomplete_files() {
+        assert!(ActiveSession::parse("url=https://example.com\n").is_none());
+        assert!(ActiveSession::parse("quality=best\noutput_dir=/tmp\n").is_none());
+    }
+
+    #[test]
+    fn session_escapes_newlines_in_url() {
+        let session = ActiveSession {
+            url: "https://example.com/a\nb".into(),
+            quality: Quality::Best,
+            output_dir: PathBuf::from("/tmp"),
+            progress: 0.0,
+        };
+        let body = format!(
+            "url={}\nquality={}\noutput_dir={}\nprogress={}\n",
+            escape_field(&session.url),
+            session.quality.key(),
+            escape_field(&path_display(&session.output_dir)),
+            session.progress
+        );
+        let parsed = ActiveSession::parse(&body).unwrap();
+        assert_eq!(parsed.url, "https://example.com/a\nb");
     }
 }

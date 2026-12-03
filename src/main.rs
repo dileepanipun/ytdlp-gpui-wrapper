@@ -1,5 +1,3 @@
-mod ytdlp;
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,7 +7,9 @@ use gpui::{
     Task, Window, WindowBounds, WindowOptions,
 };
 
-use ytdlp::{default_download_dir, path_display, DownloadEvent, DownloadJob, Quality};
+use ytdlp_gpui_wrapper::ytdlp::{
+    default_download_dir, path_display, ActiveSession, DownloadEvent, DownloadJob, Quality,
+};
 
 actions!(
     ytdlp_app,
@@ -40,7 +40,7 @@ impl Focusable for YtDlpApp {
 
 impl YtDlpApp {
     fn new(cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut app = Self {
             url: String::new(),
             url_focused: true,
             quality: Quality::Best,
@@ -54,7 +54,48 @@ impl YtDlpApp {
             job: None,
             poll_task: None,
             focus_handle: cx.focus_handle(),
+        };
+
+        if let Some(session) = ActiveSession::load() {
+            app.restore_session(session, cx);
         }
+
+        app
+    }
+
+    fn restore_session(&mut self, session: ActiveSession, cx: &mut Context<Self>) {
+        self.url = session.url;
+        self.quality = session.quality;
+        self.output_dir = session.output_dir;
+        self.progress = session.progress;
+        self.url_focused = false;
+        self.status = format!(
+            "Resuming previous download from {:.1}%…",
+            session.progress
+        )
+        .into();
+        self.push_log(format!(
+            "Restored session at {:.1}% — continuing with yt-dlp",
+            session.progress
+        ));
+        self.begin_download_inner(true, cx);
+    }
+
+    fn persist_session(&self) {
+        let session = ActiveSession {
+            url: self.url.trim().to_string(),
+            quality: self.quality,
+            output_dir: self.output_dir.clone(),
+            progress: self.progress,
+        };
+        if let Err(err) = session.save() {
+            // Continuity is best-effort; keep the UI responsive if the disk write fails.
+            eprintln!("failed to save active session: {err}");
+        }
+    }
+
+    fn clear_session(&self) {
+        ActiveSession::clear();
     }
 
     fn push_log(&mut self, line: impl Into<SharedString>) {
@@ -99,6 +140,10 @@ impl YtDlpApp {
     }
 
     fn begin_download(&mut self, cx: &mut Context<Self>) {
+        self.begin_download_inner(false, cx);
+    }
+
+    fn begin_download_inner(&mut self, resuming: bool, cx: &mut Context<Self>) {
         if self.downloading {
             return;
         }
@@ -106,23 +151,32 @@ impl YtDlpApp {
         let url = self.url.trim().to_string();
         if url.is_empty() {
             self.status = "Paste a video URL first".into();
+            self.clear_session();
             cx.notify();
             return;
         }
 
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             self.status = "URL must start with http:// or https://".into();
+            self.clear_session();
             cx.notify();
             return;
         }
 
         self.downloading = true;
-        self.progress = 0.0;
+        if !resuming {
+            self.progress = 0.0;
+            self.log.clear();
+            self.status = "Starting download…".into();
+        }
         self.speed = "—".into();
         self.eta = "—".into();
-        self.status = "Starting download…".into();
-        self.log.clear();
         self.push_log(format!("Output: {}", path_display(&self.output_dir)));
+        if resuming {
+            self.push_log("Continuity: yt-dlp will reuse any partial files");
+        }
+
+        self.persist_session();
 
         let job = DownloadJob::start(url, self.quality, self.output_dir.clone());
         self.job = Some(job);
@@ -191,13 +245,17 @@ impl YtDlpApp {
             match event {
                 DownloadEvent::Started => {
                     self.status = "Downloading…".into();
+                    self.persist_session();
                 }
                 DownloadEvent::Progress {
                     percent,
                     speed,
                     eta,
                 } => {
-                    self.progress = percent.clamp(0.0, 100.0);
+                    let percent = percent.clamp(0.0, 100.0);
+                    let crossed_percent =
+                        percent as u32 != self.progress as u32 || percent >= 100.0;
+                    self.progress = percent;
                     // Keep the last known speed/ETA when a progress tick omits them
                     // (e.g. completion lines with no ETA) instead of flashing "—".
                     if speed != "—" {
@@ -207,6 +265,9 @@ impl YtDlpApp {
                         self.eta = eta.into();
                     }
                     self.status = format!("Downloading… {percent:.1}%").into();
+                    if crossed_percent {
+                        self.persist_session();
+                    }
                 }
                 DownloadEvent::Log(line) => self.push_log(line),
                 DownloadEvent::Finished(path) => {
@@ -216,6 +277,7 @@ impl YtDlpApp {
                     self.push_log(format!("Saved to {}", path_display(&path)));
                     self.job = None;
                     self.poll_task = None;
+                    self.clear_session();
                 }
                 DownloadEvent::Failed(err) => {
                     self.downloading = false;
@@ -223,6 +285,7 @@ impl YtDlpApp {
                     self.push_log(err);
                     self.job = None;
                     self.poll_task = None;
+                    self.clear_session();
                 }
                 DownloadEvent::Cancelled => {
                     self.downloading = false;
@@ -230,6 +293,7 @@ impl YtDlpApp {
                     self.push_log("Cancelled by user");
                     self.job = None;
                     self.poll_task = None;
+                    self.clear_session();
                 }
             }
         }
@@ -593,7 +657,7 @@ impl Render for YtDlpApp {
                             .text_xs()
                             .text_color(rgb(0x6b7280))
                             .child(
-                                "Shortcuts: Ctrl+V paste · Enter download · Esc cancel · Ctrl+Q quit",
+                                "Shortcuts: Ctrl+V paste · Enter download · Esc cancel · Ctrl+Q quit · close mid-download resumes next launch",
                             ),
                     ),
             )
