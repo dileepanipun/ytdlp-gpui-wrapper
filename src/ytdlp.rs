@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,18 +170,6 @@ fn run_download(
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let progress_re = Regex::new(
-        r"(?x)
-        \[download\]\s+
-        (?P<percent>\d+(?:\.\d+)?)%
-        .*?
-        (?:at\s+(?P<speed>\S+))?
-        .*?
-        (?:ETA\s+(?P<eta>\S+))?
-        ",
-    )
-    .expect("progress regex");
-
     let destination_re =
         Regex::new(r#"(?i)(?:Destination:|Merging formats into)\s+"?(.+?)"?\s*$"#)
             .expect("destination regex");
@@ -190,18 +178,11 @@ fn run_download(
 
     let reader_tx = tx.clone();
     let stdout_thread = stdout.map(|stdout| {
-        let progress_re = progress_re.clone();
         let destination_re = destination_re.clone();
         thread::spawn(move || {
             let mut last_path = None;
             for line in BufReader::new(stdout).lines().flatten() {
-                handle_line(
-                    &line,
-                    &progress_re,
-                    &destination_re,
-                    &reader_tx,
-                    &mut last_path,
-                );
+                handle_line(&line, &destination_re, &reader_tx, &mut last_path);
             }
             last_path
         })
@@ -209,18 +190,11 @@ fn run_download(
 
     let stderr_tx = tx.clone();
     let stderr_thread = stderr.map(|stderr| {
-        let progress_re = progress_re.clone();
         let destination_re = destination_re.clone();
         thread::spawn(move || {
             let mut last_path = None;
             for line in BufReader::new(stderr).lines().flatten() {
-                handle_line(
-                    &line,
-                    &progress_re,
-                    &destination_re,
-                    &stderr_tx,
-                    &mut last_path,
-                );
+                handle_line(&line, &destination_re, &stderr_tx, &mut last_path);
             }
             last_path
         })
@@ -270,9 +244,55 @@ fn run_download(
     }
 }
 
+/// Parsed fields from a yt-dlp `[download] N% …` progress line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgressUpdate {
+    pub percent: f32,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+}
+
+fn progress_regex() -> &'static Regex {
+    // `.*?` must live *inside* the optional speed/ETA groups. Otherwise the
+    // engine matches only the percent and leaves speed/ETA as None even when
+    // both are present later on the same line.
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?x)
+            \[download\]\s+
+            (?P<percent>\d+(?:\.\d+)?)%
+            (?:.*?at\s+(?P<speed>\S+(?:\s+B/s)?))?
+            (?:.*?ETA\s+(?P<eta>\S+))?
+            ",
+        )
+        .expect("progress regex")
+    })
+}
+
+/// Parse a single yt-dlp stdout/stderr line for download progress.
+pub fn parse_progress_line(line: &str) -> Option<ProgressUpdate> {
+    let caps = progress_regex().captures(line.trim())?;
+    let percent = caps
+        .name("percent")
+        .and_then(|m| m.as_str().parse::<f32>().ok())?;
+    let speed = caps
+        .name("speed")
+        .map(|m| m.as_str().to_string())
+        .filter(|s| !s.is_empty());
+    let eta = caps
+        .name("eta")
+        .map(|m| m.as_str().to_string())
+        .filter(|s| !s.is_empty());
+    Some(ProgressUpdate {
+        percent,
+        speed,
+        eta,
+    })
+}
+
 fn handle_line(
     line: &str,
-    progress_re: &Regex,
     destination_re: &Regex,
     tx: &Sender<DownloadEvent>,
     last_path: &mut Option<PathBuf>,
@@ -282,23 +302,11 @@ fn handle_line(
         return;
     }
 
-    if let Some(caps) = progress_re.captures(trimmed) {
-        let percent = caps
-            .name("percent")
-            .and_then(|m| m.as_str().parse::<f32>().ok())
-            .unwrap_or(0.0);
-        let speed = caps
-            .name("speed")
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_else(|| "—".into());
-        let eta = caps
-            .name("eta")
-            .map(|m| m.as_str().to_string())
-            .unwrap_or_else(|| "—".into());
+    if let Some(update) = parse_progress_line(trimmed) {
         let _ = tx.send(DownloadEvent::Progress {
-            percent,
-            speed,
-            eta,
+            percent: update.percent,
+            speed: update.speed.unwrap_or_else(|| "—".into()),
+            eta: update.eta.unwrap_or_else(|| "—".into()),
         });
     }
 
@@ -331,4 +339,43 @@ pub fn default_download_dir() -> PathBuf {
 
 pub fn path_display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_speed_and_eta_from_typical_progress_line() {
+        let update = parse_progress_line(
+            "[download]   0.6% of ~ 1234.56MiB at  234.56KiB/s ETA 01:29:23",
+        )
+        .expect("progress line");
+        assert!((update.percent - 0.6).abs() < f32::EPSILON);
+        assert_eq!(update.speed.as_deref(), Some("234.56KiB/s"));
+        assert_eq!(update.eta.as_deref(), Some("01:29:23"));
+    }
+
+    #[test]
+    fn parses_fragment_progress_and_unknown_speed() {
+        let frag = parse_progress_line(
+            "[download]  45.2% of ~  100.00MiB at  500.00KiB/s ETA 00:01:45 (frag 12/50)",
+        )
+        .expect("frag line");
+        assert!((frag.percent - 45.2).abs() < f32::EPSILON);
+        assert_eq!(frag.speed.as_deref(), Some("500.00KiB/s"));
+        assert_eq!(frag.eta.as_deref(), Some("00:01:45"));
+
+        let unknown =
+            parse_progress_line("[download]   0.0% of ? at Unknown B/s ETA Unknown")
+                .expect("unknown speed line");
+        assert_eq!(unknown.speed.as_deref(), Some("Unknown B/s"));
+        assert_eq!(unknown.eta.as_deref(), Some("Unknown"));
+    }
+
+    #[test]
+    fn ignores_non_progress_download_lines() {
+        assert!(parse_progress_line("[download] Destination: /tmp/foo.mp4").is_none());
+        assert!(parse_progress_line("[download] Downloading item 1 of 1").is_none());
+    }
 }

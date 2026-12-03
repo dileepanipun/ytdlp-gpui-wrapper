@@ -198,8 +198,14 @@ impl YtDlpApp {
                     eta,
                 } => {
                     self.progress = percent.clamp(0.0, 100.0);
-                    self.speed = speed.into();
-                    self.eta = eta.into();
+                    // Keep the last known speed/ETA when a progress tick omits them
+                    // (e.g. completion lines with no ETA) instead of flashing "—".
+                    if speed != "—" {
+                        self.speed = speed.into();
+                    }
+                    if eta != "—" {
+                        self.eta = eta.into();
+                    }
                     self.status = format!("Downloading… {percent:.1}%").into();
                 }
                 DownloadEvent::Log(line) => self.push_log(line),
