@@ -1,0 +1,20 @@
+[package]
+name = "ytdlp-gpui-wrapper"
+version = "0.1.0"
+edition = "2021"
+description = "A GPUI desktop wrapper for yt-dlp"
+license = "MIT"
+
+[dependencies]
+gpui = "0.2"
+regex = "1"
+dirs = "6"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+# gpui 0.2 pulls xattr 0.2.3 via zed-async-tar; that release still
+# references libc::ENOATTR, removed from recent libc on Linux.
+[patch.crates-io]
+xattr = { path = "vendor/xattr" }

@@ -1,0 +1,7 @@
+/target
+/vendor/xattr/target
+**/*.rs.bk
+.DS_Store
+*.log
+.cursor/
+.claude/
